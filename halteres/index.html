@@ -730,8 +730,8 @@
       For weeks you can only lift about three times. Four workouts rotate
       A1, B1, A2, B2, and the app picks whichever is next, however many
       days have passed. Each workout has three tiers. T1 is a heavy main
-      lift at 5×3+. T2 is a second main lift at 3×10. T3 is an accessory
-      at 3×15+. The + means the last set goes for as many reps as you can.
+      lift at 5×3+. T2 is a second main lift at 3×10. T3 is an accessory:
+      pull-ups at 3×5+ or dumbbell rows at 3×15+. The + means the last set goes for as many reps as you can.
       Add weight every time you make all the reps: 5 kg / 10 lb on squat
       and deadlift, 2.5 kg / 5 lb on bench and press. A miss keeps the
       weight and moves to the next scheme: T1 5×3 → 6×2 → 10×1, T2 3×10 →
@@ -739,13 +739,27 @@
       85% of the weight. The original says to test a new 5-rep max and
       take 85% of that, so override the weight if you do. T2 restarts at
       3×10, 7.5–10 kg (15–20 lb) above where its last 3×10 run began. T3
-      adds weight once the last set reaches 25 reps. Barbell days are in
+      adds weight once the last set reaches 25 reps on rows, 10 on
+      pull-ups. Pull-ups log the weight added to bodyweight: 0 is
+      bodyweight alone, and a negative number is band or machine
+      assistance. Barbell days are in
       the log, horizon and CSV. Beeminder treats them like strength
       aerobics days. The S&amp;S engine ignores them, but the stats strip counts them, tonnage included.
     </div>
     <div class="settings-row btn-group">
       <button class="btn btn-tiny" id="bb-unit-kg" onclick="setBbUnit('kg')">kg</button>
       <button class="btn btn-tiny" id="bb-unit-lb" onclick="setBbUnit('lb')">lb</button>
+    </div>
+
+    <div class="settings-section-title">Bodyweight</div>
+    <div class="settings-note">
+      Pull-ups lift your bodyweight plus whatever you add, so the app
+      counts both in tonnage. Each pull-up session keeps the bodyweight
+      it was logged at; sessions from before you set it use the current value.
+    </div>
+    <div class="settings-row">
+      <label for="bodyweight-input" id="bodyweight-label">Your bodyweight</label>
+      <input type="number" class="half" id="bodyweight-input" min="20" max="1000" step="any" inputmode="decimal" onchange="bodyweightChanged()">
     </div>
 
     <div class="settings-section-title">Bells (kg)</div>
@@ -965,9 +979,9 @@ const BW_DEFAULT = { top: 3, ladders: 5 };
 const BB_KEY = 'halteres_barbell';
 const BB_DAYS = ['A1', 'B1', 'A2', 'B2'];
 const BB_PLAN = {
-  A1: [['squat', 1], ['bench', 2], ['pulldown', 3]],
+  A1: [['squat', 1], ['bench', 2], ['pullup', 3]],
   B1: [['ohp', 1], ['deadlift', 2], ['row', 3]],
-  A2: [['bench', 1], ['squat', 2], ['pulldown', 3]],
+  A2: [['bench', 1], ['squat', 2], ['pullup', 3]],
   B2: [['deadlift', 1], ['ohp', 2], ['row', 3]],
 };
 const BB_LIFTS = {
@@ -977,9 +991,20 @@ const BB_LIFTS = {
   ohp:      { name: 'overhead press', short: 'ohp',   lower: false, bar: true },
   pulldown: { name: 'lat pulldown',   short: 'pd',    lower: false, bar: false },
   row:      { name: 'dumbbell row',   short: 'row',   lower: false, bar: false },
+  // Pull-ups log the load on top of bodyweight: 0 is plain bodyweight, a
+  // negative weight is band or machine assistance. Too hard for 3×15+, so
+  // they carry their own T3 scheme and add-weight target.
+  pullup:   { name: 'pull-ups',       short: 'pu',    lower: false, bar: false, bw: true,
+              t3: { sets: 3, reps: 5, target: 10 } },
 };
 const BB_MAIN = ['squat', 'bench', 'deadlift', 'ohp'];
-const BB_ACC = ['pulldown', 'row'];
+// Every accessory a log may hold. The lat pulldown left the plan for
+// pull-ups but stays here so its old sessions still load.
+const BB_ACC = ['pulldown', 'row', 'pullup'];
+const BB_PLAN_ACC = [...new Set(Object.values(BB_PLAN).flat().filter(([, tier]) => tier === 3).map(([x]) => x))];
+// An old session keeps the accessory it was logged with when edited.
+const BB_REPLACED = { pullup: 'pulldown' };
+const BB_BW_MIN = -500;
 // Rep schemes per tier, in the order a miss walks through them. The last
 // set of each is AMRAP.
 const BB_SCHEMES = {
@@ -1003,7 +1028,7 @@ const LB_PER_KG = 2.20462;
 const BB_START_LB = {
   squat1: 90, squat2: 60, bench1: 75, bench2: 50,
   deadlift1: 120, deadlift2: 90, ohp1: 50, ohp2: 45,
-  pulldown3: 65, row3: 40,
+  pulldown3: 65, row3: 40, pullup3: 0,
 };
 
 // ── Storage (meridian-style) ─────────────────────────────────────
@@ -1111,7 +1136,9 @@ function sanitizeCfg(raw) {
   const twoHandEvery = TWO_HAND_OPTIONS.includes(the) ? the : TWO_HAND_DEFAULT;
   const mode = raw && (raw.mode === 'bw' || raw.mode === 'bb') ? raw.mode : 'kb';
   const bbUnit = raw && raw.bbUnit === 'kg' ? 'kg' : 'lb';
-  return { bells: bells.length ? bells : [16, 24, 32], goal, twoHandEvery, mode, bbUnit };
+  const bwKg = raw ? finiteOrNull(raw.bodyweightKg) : null;
+  const bodyweightKg = bwKg != null && bwKg >= 9 && bwKg <= 500 ? bwKg : null;
+  return { bells: bells.length ? bells : [16, 24, 32], goal, twoHandEvery, mode, bbUnit, bodyweightKg };
 }
 
 function clampInt(v, lo, hi) {
@@ -1146,7 +1173,8 @@ function sanitizeBwSessions(raw) {
   return clean;
 }
 
-// Barbell session = {id, t, day, u, lifts: [{x, tier, st, w, ok, amrap}], note}.
+// Barbell session = {id, t, day, u, lifts: [{x, tier, st, w, ok, amrap, bw?}], note}.
+// bw is the bodyweight (in u) a pull-up was logged at, when one was set.
 // st indexes BB_SCHEMES[tier]; ok = every prescribed rep made; amrap = reps
 // on the last set. A lift absent from lifts was skipped.
 function sanitizeBbSessions(raw) {
@@ -1163,11 +1191,14 @@ function sanitizeBbSessions(raw) {
       const tier = clampInt(l.tier, 1, 3);
       if (!tier || (tier === 3) !== BB_ACC.includes(l.x) || seen.has(l.x + tier)) continue;
       const w = finiteOrNull(l.w);
-      if (w == null || w <= 0 || w > 2000) continue;
+      if (w == null || w > 2000 || (BB_LIFTS[l.x].bw ? w < BB_BW_MIN : w <= 0)) continue;
       const st = clampInt(l.st, 0, BB_SCHEMES[tier].length - 1) ?? 0;
       const amrap = clampInt(l.amrap, 0, 99) ?? 0;
       seen.add(l.x + tier);
-      lifts.push({ x: l.x, tier, st, w, amrap, ok: !!l.ok && (tier === 2 || amrap >= BB_SCHEMES[tier][st].reps) });
+      const lift = { x: l.x, tier, st, w, amrap, ok: !!l.ok && (tier === 2 || amrap >= bbScheme(tier, st, l.x).reps) };
+      const bw = BB_LIFTS[l.x].bw ? finiteOrNull(l.bw) : null;
+      if (bw != null && bw >= 20 && bw <= 1100) lift.bw = bw;
+      lifts.push(lift);
     }
     if (!lifts.length) continue;
     lifts.sort((a, b) => a.tier - b.tier);
@@ -1311,13 +1342,14 @@ function workTonnage(ex, parts) { return parts.reduce((s, p) => s + p.w * p.n * 
 
 // Barbell session tonnage in kg. Every set but the last counts the prescribed
 // reps; the AMRAP set (T1/T3) counts what was logged. A missed T2 isn't logged
-// rep by rep, so it counts as prescribed.
+// rep by rep, so it counts as prescribed. Pull-ups move bodyweight plus the
+// weight added: the bodyweight stamped on the lift, else today's setting.
 function bbTonnage(s) {
   const kg = s.u === 'lb' ? 1 / LB_PER_KG : 1;
   return s.lifts.reduce((sum, l) => {
-    const sc = BB_SCHEMES[l.tier][l.st];
+    const sc = bbScheme(l.tier, l.st, l.x);
     const reps = (sc.sets - 1) * sc.reps + (bbAmrap(l.tier) ? l.amrap : sc.reps);
-    return sum + l.w * kg * reps;
+    return sum + Math.max(0, bbBodyW(l, s.u) + l.w) * kg * reps;
   }, 0);
 }
 
@@ -1490,22 +1522,52 @@ reseedBw();
 // re-derives everything after it. Weights logged in the other unit are
 // converted and rounded to this unit's plates.
 const fmtNum = w => String(Math.round(w * 100) / 100);
-function bbRound(w, step) { return Math.max(step, Math.round(w / step) * step); }
+// free = the weight may be zero or negative (pull-ups).
+function bbRound(w, step, free) {
+  const r = Math.round(w / step) * step;
+  return free ? r || 0 : Math.max(step, r);
+}
 function bbWeightIn(s, l) {
   const u = cfg.bbUnit;
   if (s.u === u) return l.w;
-  return bbRound(u === 'lb' ? l.w * LB_PER_KG : l.w / LB_PER_KG, BB_UNITS[u].round);
+  return bbRound(u === 'lb' ? l.w * LB_PER_KG : l.w / LB_PER_KG, BB_UNITS[u].round, BB_LIFTS[l.x].bw);
 }
+// A typed weight for lift x, or null when it's empty or out of range.
+function bbParseW(x, str) {
+  str = String(str).trim().replace(',', '.').replace('−', '-');
+  if (str === '') return null;
+  const w = Number(str);
+  if (!isFinite(w) || w > 2000) return null;
+  return (BB_LIFTS[x].bw ? w >= BB_BW_MIN : w > 0) ? w : null;
+}
+// '@90', or for pull-ups 'BW', 'BW+5', 'BW−10'; u is appended to a number.
+function bbAt(x, w, u = '') {
+  if (!BB_LIFTS[x].bw) return '@' + fmtNum(w) + u;
+  return w ? 'BW' + (w > 0 ? '+' : '−') + fmtNum(Math.abs(w)) + u : 'BW';
+}
+// Bodyweight in unit u, to one decimal, or null when it isn't set.
+function bodyweightIn(u) {
+  if (cfg.bodyweightKg == null) return null;
+  return Math.round((u === 'lb' ? cfg.bodyweightKg * LB_PER_KG : cfg.bodyweightKg) * 10) / 10;
+}
+// The bodyweight a lift moves on top of its logged weight, in unit u (the
+// session's own unit for a logged lift): 0 unless it's a pull-up.
+function bbBodyW(l, u) {
+  if (!BB_LIFTS[l.x].bw) return 0;
+  return l.bw ?? bodyweightIn(u) ?? 0;
+}
+const bbT3Target = x => BB_LIFTS[x].t3 ? BB_LIFTS[x].t3.target : BB_T3_TARGET;
 const bbSide = x => BB_LIFTS[x].lower ? 'lower' : 'upper';
 const bbAmrap = tier => tier !== 2; // T2 is straight sets
-function bbScheme(tier, st) { return BB_SCHEMES[tier][st]; }
-function fmtScheme(tier, st) {
-  const sc = bbScheme(tier, st);
+// x matters only on T3, where a lift may carry its own scheme.
+function bbScheme(tier, st, x) { return tier === 3 && x && BB_LIFTS[x].t3 || BB_SCHEMES[tier][st]; }
+function fmtScheme(tier, st, x) {
+  const sc = bbScheme(tier, st, x);
   return sc.sets + '×' + sc.reps + (bbAmrap(tier) ? '+' : '');
 }
 function bbDefaultW(x, tier) {
   const lb = BB_START_LB[x + tier];
-  return cfg.bbUnit === 'lb' ? lb : bbRound(lb / LB_PER_KG, BB_UNITS.kg.round);
+  return cfg.bbUnit === 'lb' ? lb : bbRound(lb / LB_PER_KG, BB_UNITS.kg.round, BB_LIFTS[x].bw);
 }
 
 // Every logged entry for one lift at one tier, oldest first.
@@ -1525,7 +1587,7 @@ function bbNext(x, tier) {
   if (!hist.length) return { st: 0, w: bbDefaultW(x, tier) };
   const { l, w } = hist[hist.length - 1];
   const U = BB_UNITS[cfg.bbUnit];
-  if (tier === 3) return { st: 0, w: l.amrap >= BB_T3_TARGET ? w + U.t3Inc : w };
+  if (tier === 3) return { st: 0, w: l.amrap >= bbT3Target(x) ? w + U.t3Inc : w };
   if (l.ok) return { st: l.st, w: w + U.inc[bbSide(x)] };
   if (l.st < BB_SCHEMES[tier].length - 1) return { st: l.st + 1, w };
   if (tier === 1) return { st: 0, w: bbRound(w * BB_T1_RESET, U.round), reset: true };
@@ -1557,7 +1619,7 @@ function bbPlates(w) {
 function e1rm(w, r) { return r <= 1 ? w : w * (1 + r / 30); }
 
 function fmtBbLift(l, u) {
-  return BB_LIFTS[l.x].short + ' ' + fmtScheme(l.tier, l.st) + ' @' + fmtNum(l.w) + u +
+  return BB_LIFTS[l.x].short + ' ' + fmtScheme(l.tier, l.st, l.x) + ' ' + bbAt(l.x, l.w, u) +
     (bbAmrap(l.tier) && l.amrap ? ' (' + l.amrap + ')' : '') + (l.ok || l.tier === 3 ? '' : ' ✕');
 }
 
@@ -1572,7 +1634,7 @@ function reseedBb(day) {
   const lifts = {};
   for (const [x, tier] of BB_PLAN[day]) {
     const n = bbNext(x, tier);
-    lifts[x + tier] = { x, tier, st: n.st, w: n.w, reset: !!n.reset, ok: true, amrap: bbScheme(tier, n.st).reps, on: true };
+    lifts[x + tier] = { x, tier, st: n.st, w: n.w, reset: !!n.reset, ok: true, amrap: bbScheme(tier, n.st, x).reps, on: true };
   }
   bbSel = { day, lifts };
 }
@@ -1583,19 +1645,19 @@ function setBbDay(day) { reseedBb(day); bbChanged(); }
 function toggleBbInclude(slot) { bbSel.lifts[slot].on = !bbSel.lifts[slot].on; bbChanged(); }
 function setBbStage(slot, st) {
   const l = bbSel.lifts[slot];
-  l.st = st; l.ok = true; l.reset = false; l.amrap = bbScheme(l.tier, st).reps;
+  l.st = st; l.ok = true; l.reset = false; l.amrap = bbScheme(l.tier, st, l.x).reps;
   bbChanged();
 }
 function bumpBbW(slot, d) {
   const l = bbSel.lifts[slot];
   const step = BB_UNITS[cfg.bbUnit].round;
-  l.w = bbRound(l.w + d * step, step);
+  l.w = bbRound(l.w + d * step, step, BB_LIFTS[l.x].bw);
   bbChanged();
 }
 function setBbOk(slot, ok) {
   const l = bbSel.lifts[slot];
   l.ok = ok;
-  const reps = bbScheme(l.tier, l.st).reps;
+  const reps = bbScheme(l.tier, l.st, l.x).reps;
   if (ok && l.amrap < reps) l.amrap = reps;
   bbChanged();
 }
@@ -1604,7 +1666,7 @@ function bumpBbAmrap(slot, d) {
   l.amrap = Math.max(0, Math.min(99, l.amrap + d));
   // A short last set is a miss; a full one only counts as made on T3, which
   // has no made/missed toggle. On T1 a miss on an earlier set still stands.
-  const full = l.amrap >= bbScheme(l.tier, l.st).reps;
+  const full = l.amrap >= bbScheme(l.tier, l.st, l.x).reps;
   if (!full || l.tier === 3) l.ok = full;
   bbChanged();
 }
@@ -1625,10 +1687,11 @@ function buildBbCards() {
       '<div class="chips bb-schemes"></div>' +
       '<div class="bb-line"><div class="step-row">' +
       '<button type="button" class="step-btn" onclick="bumpBbW(\'' + slot + '\', -1)">−</button>' +
-      '<input type="text" class="bb-w" autocomplete="off" inputmode="decimal" enterkeyhint="done">' +
+      '<input type="text" class="bb-w" autocomplete="off" inputmode="' + (BB_LIFTS[x].bw ? 'text' : 'decimal') + '" enterkeyhint="done">' +
       '<span class="step-label bb-unit"></span>' +
       '<button type="button" class="step-btn" onclick="bumpBbW(\'' + slot + '\', 1)">＋</button></div></div>' +
       (BB_LIFTS[x].bar ? '<div class="bb-plates"></div>' : '') +
+      (BB_LIFTS[x].bw ? '<div class="bb-plates bb-total"></div>' : '') +
       '<div class="bb-line">' + (tier !== 3 ? '<div class="chips bb-result"></div>' : '') +
       (bbAmrap(tier) ? '<div class="step-row">' +
         '<button type="button" class="step-btn" onclick="bumpBbAmrap(\'' + slot + '\', -1)">−</button>' +
@@ -1637,8 +1700,8 @@ function buildBbCards() {
       '</div>';
     const input = card.querySelector('.bb-w');
     input.addEventListener('input', () => {
-      const v = Number(input.value.replace(',', '.'));
-      if (isFinite(v) && v > 0 && v <= 2000) { bbSel.lifts[slot].w = v; renderBbForm(); renderToday(); }
+      const v = bbParseW(x, input.value);
+      if (v != null) { bbSel.lifts[slot].w = v; renderBbForm(); renderToday(); }
     });
     input.addEventListener('blur', () => renderBbForm());
     input.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') input.blur(); });
@@ -1663,7 +1726,7 @@ function renderBbForm() {
     // A tier with a single scheme (T3) still shows it, as a fixed label.
     const schemes = card.querySelector('.bb-schemes');
     if (BB_SCHEMES[l.tier].length === 1) {
-      schemes.innerHTML = '<span class="chip active fixed">' + fmtScheme(l.tier, 0) + '</span>';
+      schemes.innerHTML = '<span class="chip active fixed">' + fmtScheme(l.tier, 0, l.x) + '</span>';
     } else {
       schemes.innerHTML = BB_SCHEMES[l.tier].map((_, st) =>
         '<button type="button" class="chip' + (st === l.st ? ' active' : '') +
@@ -1671,10 +1734,20 @@ function renderBbForm() {
     }
     const input = card.querySelector('.bb-w');
     if (document.activeElement !== input) input.value = fmtNum(l.w);
-    card.querySelector('.bb-unit').textContent = cfg.bbUnit + (l.reset ? ' · reset' : '');
+    card.querySelector('.bb-unit').textContent = cfg.bbUnit +
+      (BB_LIFTS[l.x].bw ? (l.w < 0 ? ' assistance' : ' added') : '') + (l.reset ? ' · reset' : '');
     const plates = card.querySelector('.bb-plates');
-    if (plates) plates.textContent = bbPlates(l.w);
-    const reps = bbScheme(l.tier, l.st).reps;
+    if (plates && BB_LIFTS[l.x].bar) plates.textContent = bbPlates(l.w);
+    const total = card.querySelector('.bb-total');
+    if (total) {
+      const body = bodyweightIn(cfg.bbUnit);
+      total.textContent = (body != null
+        ? 'bodyweight ' + fmtNum(body) + (l.w ? (l.w > 0 ? ' + ' : ' − ') + fmtNum(Math.abs(l.w)) : '') +
+          ' = ' + fmtNum(Math.max(0, body + l.w)) + ' ' + cfg.bbUnit + ' moved'
+        : 'set your bodyweight in settings to count it in tonnage') +
+        ' · 0 is bodyweight alone · below 0 is band or machine assistance';
+    }
+    const reps = bbScheme(l.tier, l.st, l.x).reps;
     const result = card.querySelector('.bb-result');
     if (result) result.innerHTML =
       '<button type="button" class="chip' + (l.ok ? ' active' : '') + '" onclick="setBbOk(\'' + slot + '\', true)">made ✓</button>' +
@@ -1682,7 +1755,7 @@ function renderBbForm() {
     const amrap = card.querySelector('.bb-amrap');
     if (amrap) {
       amrap.innerHTML = 'last set <span class="hv">' + l.amrap + '</span> reps' +
-        (l.tier === 3 ? ' · ' + BB_T3_TARGET + ' adds weight' : l.amrap < reps ? ' · short of ' + reps : '');
+        (l.tier === 3 ? ' · ' + bbT3Target(l.x) + ' adds weight' : l.amrap < reps ? ' · short of ' + reps : '');
     }
   }
 
@@ -1690,7 +1763,7 @@ function renderBbForm() {
   const btn = document.getElementById('log-session-btn');
   btn.disabled = !on.length;
   btn.textContent = on.length
-    ? '＋ log GZCLP ' + bbSel.day + ' — ' + on.map(l => BB_LIFTS[l.x].short + ' ' + fmtScheme(l.tier, l.st) + ' @' + fmtNum(l.w)).join(' · ')
+    ? '＋ log GZCLP ' + bbSel.day + ' — ' + on.map(l => BB_LIFTS[l.x].short + ' ' + fmtScheme(l.tier, l.st, l.x) + ' ' + bbAt(l.x, l.w)).join(' · ')
     : 'nothing to log — every lift skipped';
 }
 
@@ -1701,7 +1774,10 @@ function logBb() {
   const noteEl = document.getElementById('note-input');
   const [entry] = sanitizeBbSessions([{
     id: t + Math.random(), t, day: bbSel.day, u: cfg.bbUnit,
-    lifts: on.map(({ x, tier, st, w, ok, amrap }) => ({ x, tier, st, w, ok, amrap: bbAmrap(tier) ? amrap : 0 })),
+    lifts: on.map(({ x, tier, st, w, ok, amrap }) => ({
+      x, tier, st, w, ok, amrap: bbAmrap(tier) ? amrap : 0,
+      bw: BB_LIFTS[x].bw ? bodyweightIn(cfg.bbUnit) : null,
+    })),
     note: noteEl.value,
   }]);
   if (!entry) return;
@@ -2019,7 +2095,7 @@ function renderTodayBw(todayK) {
 
 function bbPlanRow(l, u) {
   return '<div class="plan-row"><span class="ex-bb">T' + l.tier + ' ' + BB_LIFTS[l.x].name + '</span>' +
-    '<span class="plan-what">' + esc(fmtScheme(l.tier, l.st) + ' @' + fmtNum(l.w) + ' ' + u) + '</span></div>';
+    '<span class="plan-what">' + esc(fmtScheme(l.tier, l.st, l.x) + ' ' + bbAt(l.x, l.w, ' ' + u)) + '</span></div>';
 }
 
 function renderTodayBb(todayK) {
@@ -2369,13 +2445,13 @@ function renderBbProgress() {
       '<span class="bb-what">T1 ' + fmtScheme(1, t1.st) + ' @' + fmtNum(t1.w) + ' · T2 ' + fmtScheme(2, t2.st) + ' @' + fmtNum(t2.w) + '</span>' +
       '<span class="bb-best">' + (best != null ? 'e1RM ' + Math.round(best) + ' ' + u : 'no T1 yet') + '</span></div>';
   }
-  for (const x of BB_ACC) {
+  for (const x of BB_PLAN_ACC) {
     const hist = bbHistory(x, 3);
     const n = bbNext(x, 3);
     const last = hist.length ? hist[hist.length - 1].l.amrap : null;
     rows += '<div class="bb-row"><span class="ex-bb">' + BB_LIFTS[x].name + '</span>' +
-      '<span class="bb-what">T3 ' + fmtScheme(3, 0) + ' @' + fmtNum(n.w) + '</span>' +
-      '<span class="bb-best">' + (last != null ? 'last set ' + last + '/' + BB_T3_TARGET : 'no T3 yet') + '</span></div>';
+      '<span class="bb-what">T3 ' + fmtScheme(3, 0, x) + ' ' + bbAt(x, n.w) + '</span>' +
+      '<span class="bb-best">' + (last != null ? 'last set ' + last + '/' + bbT3Target(x) : 'no T3 yet') + '</span></div>';
   }
   el.innerHTML = '<div class="prog-card">' +
     '<div class="prog-head"><span class="ex-name ex-bb">barbell · GZCLP</span>' +
@@ -2793,6 +2869,14 @@ function openBbEdit(id) {
 
 // Rows follow the selected workout; a lift the session didn't log starts
 // empty, and an empty weight means skipped.
+// The plan's lifts for a day, except that a session logged with an
+// accessory the plan has since replaced keeps showing that accessory.
+function bbEditPlan(s, day) {
+  return BB_PLAN[day].map(([x, tier]) => {
+    const old = BB_REPLACED[x];
+    return old && s.lifts.some(l => l.x === old && l.tier === tier) ? [old, tier] : [x, tier];
+  });
+}
 function renderBbEditLifts() {
   const s = bbSessions.find(x => x.id === bbEditId);
   if (!s) return;
@@ -2805,20 +2889,21 @@ function renderBbEditLifts() {
     const id = wEl.id.slice('bb-edit-w-'.length);
     const rEl = document.getElementById('bb-edit-r-' + id);
     const okEl = document.getElementById('bb-edit-ok-' + id);
-    const w = Number(wEl.value.replace(',', '.'));
-    typed[id] = w > 0 ? {
+    const w = bbParseW(id.slice(0, -1), wEl.value);
+    typed[id] = w != null ? {
       st: Number(document.getElementById('bb-edit-st-' + id).value), w,
       amrap: rEl && rEl.value !== '' ? Number(rEl.value) : '', ok: okEl ? okEl.checked : true,
     } : null;
   }
-  document.getElementById('bb-edit-lifts').innerHTML = BB_PLAN[day].map(([x, tier]) => {
+  document.getElementById('bb-edit-lifts').innerHTML = bbEditPlan(s, day).map(([x, tier]) => {
     const id = x + tier;
     const l = id in typed ? typed[id] : s.lifts.find(e => e.x === x && e.tier === tier);
     return '<div class="settings-row"><label>T' + tier + ' ' + BB_LIFTS[x].name + ': scheme / weight ' + s.u +
+      (BB_LIFTS[x].bw ? ' added, 0 = bodyweight' : '') +
       ' (empty = skipped)' + (bbAmrap(tier) ? ' / last-set reps' : '') + '</label>' +
       '<select class="half" id="bb-edit-st-' + id + '">' + BB_SCHEMES[tier].map((_, st) =>
-        '<option value="' + st + '"' + (l && l.st === st ? ' selected' : '') + '>' + fmtScheme(tier, st) + '</option>').join('') + '</select>' +
-      '<input type="text" class="half" inputmode="decimal" id="bb-edit-w-' + id + '" autocomplete="off" value="' + (l ? fmtNum(l.w) : '') + '">' +
+        '<option value="' + st + '"' + (l && l.st === st ? ' selected' : '') + '>' + fmtScheme(tier, st, x) + '</option>').join('') + '</select>' +
+      '<input type="text" class="half" inputmode="' + (BB_LIFTS[x].bw ? 'text' : 'decimal') + '" id="bb-edit-w-' + id + '" autocomplete="off" value="' + (l ? fmtNum(l.w) : '') + '">' +
       (bbAmrap(tier) ? '<input type="number" class="half" min="0" max="99" step="1" id="bb-edit-r-' + id + '" value="' + (l ? l.amrap : '') + '">' : '') +
       (tier !== 3 ? '<span class="chk"><input type="checkbox" id="bb-edit-ok-' + id + '"' + (!l || l.ok ? ' checked' : '') + '> made every rep</span>' : '') +
       '</div>';
@@ -2836,18 +2921,19 @@ function saveBbEdit() {
   const t = new Date(document.getElementById('bb-edit-time').value).getTime();
   const day = document.getElementById('bb-edit-day').value;
   const lifts = [];
-  for (const [x, tier] of BB_PLAN[day]) {
+  for (const [x, tier] of bbEditPlan(s, day)) {
     const id = x + tier;
-    const w = Number(document.getElementById('bb-edit-w-' + id).value.replace(',', '.'));
-    if (!(w > 0)) continue;
+    const w = bbParseW(x, document.getElementById('bb-edit-w-' + id).value);
+    if (w == null) continue;
     const st = Number(document.getElementById('bb-edit-st-' + id).value);
     const rEl = document.getElementById('bb-edit-r-' + id);
     const okEl = document.getElementById('bb-edit-ok-' + id);
     const ok = okEl ? okEl.checked : true;
     // An empty reps box on a made lift means the prescribed reps, not 0,
     // which sanitizing would otherwise turn into a miss.
-    const amrap = !rEl ? 0 : rEl.value.trim() === '' ? (ok ? bbScheme(tier, st).reps : 0) : Number(rEl.value);
-    lifts.push({ x, tier, st, w, amrap, ok });
+    const amrap = !rEl ? 0 : rEl.value.trim() === '' ? (ok ? bbScheme(tier, st, x).reps : 0) : Number(rEl.value);
+    const was = s.lifts.find(e => e.x === x && e.tier === tier);
+    lifts.push({ x, tier, st, w, amrap, ok, bw: was && was.bw != null ? was.bw : BB_LIFTS[x].bw ? bodyweightIn(s.u) : null });
   }
   // As with bodyweight, an edit that doesn't survive sanitizing leaves the
   // session as it was rather than deleting it.
@@ -2928,6 +3014,19 @@ function setTwoHandEvery(n) {
 
 function markBbUnitButtons() {
   for (const u of ['kg', 'lb']) document.getElementById('bb-unit-' + u).classList.toggle('sel', cfg.bbUnit === u);
+  // Bodyweight is entered in the barbell unit, so it follows the switch.
+  document.getElementById('bodyweight-label').textContent = 'Your bodyweight, ' + cfg.bbUnit + ' (empty = not set)';
+  const body = bodyweightIn(cfg.bbUnit);
+  document.getElementById('bodyweight-input').value = body != null ? body : '';
+}
+function bodyweightChanged() {
+  const raw = document.getElementById('bodyweight-input').value.trim();
+  const v = Number(raw);
+  const kg = raw === '' || !isFinite(v) ? null : cfg.bbUnit === 'lb' ? v / LB_PER_KG : v;
+  cfg = sanitizeCfg({ ...cfg, bodyweightKg: kg });
+  saveCfg();
+  markBbUnitButtons();
+  renderAll();
 }
 
 function setBbUnit(u) {
@@ -2973,14 +3072,15 @@ function goalChanged() {
 // columns empty and fill ladders, duration and a top/variation pair per
 // exercise. Rows with no kind column are from older exports, all kettlebell.
 // kind=bb rows fill day, unit and barbell, the lifts as
-// lift:tier:scheme:weight:made:last-set-reps joined by ';'.
+// lift:tier:scheme:weight:made:last-set-reps joined by ';', with :bodyweight
+// after a pull-up logged with one.
 const CSV_HEADER = 'id,timestamp,iso,swings,getups,test,swings_time,getups_time,note,two_hand,kind,ladders,duration' +
   BW_IDS.map(x => ',' + x + '_top,' + x + '_variation').join('') + ',day,unit,barbell';
-const bbLiftsToStr = lifts => lifts.map(l => [l.x, l.tier, l.st, l.w, l.ok ? 1 : 0, l.amrap].join(':')).join(';');
+const bbLiftsToStr = lifts => lifts.map(l => [l.x, l.tier, l.st, l.w, l.ok ? 1 : 0, l.amrap].concat(l.bw != null ? [l.bw] : []).join(':')).join(';');
 function parseBbLifts(str) {
   return String(str).split(';').filter(Boolean).map(part => {
-    const [x, tier, st, w, ok, amrap] = part.split(':');
-    return { x, tier: Number(tier), st: Number(st), w: Number(w), ok: ok === '1', amrap: Number(amrap) };
+    const [x, tier, st, w, ok, amrap, bw] = part.split(':');
+    return { x, tier: Number(tier), st: Number(st), w: Number(w), ok: ok === '1', amrap: Number(amrap), bw: bw ? Number(bw) : null };
   });
 }
 const csvQuote = s => '"' + String(s).replace(/"/g, '""') + '"';
@@ -3333,7 +3433,7 @@ if (window.AristeiaSync) AristeiaSync.register({
     sessions: { read: () => sessions, clean: sanitizeSessions, set: v => { sessions = v; saveSessions(); } },
     bodyweight: { read: () => bwSessions, clean: sanitizeBwSessions, set: v => { bwSessions = v; saveBwSessions(); } },
     barbell: { read: () => bbSessions, clean: sanitizeBbSessions, set: v => { bbSessions = v; saveBbSessions(); } },
-    config: AristeiaSync.singleton(() => cfg, ['bells', 'goal', 'twoHandEvery', 'bbUnit'], next => { cfg = sanitizeCfg({ ...cfg, ...next }); saveCfg(); }),
+    config: AristeiaSync.singleton(() => cfg, ['bells', 'goal', 'twoHandEvery', 'bbUnit', 'bodyweightKg'], next => { cfg = sanitizeCfg({ ...cfg, ...next }); saveCfg(); }),
   },
   onChange: (ch, { seed }) => {
     if (!seed) {

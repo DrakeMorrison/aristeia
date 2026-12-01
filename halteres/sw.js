@@ -1,4 +1,4 @@
-const CACHE = 'halteres-v15';
+const CACHE = 'halteres-v16';
 const CORE = ['./', './index.html', '../sync.js', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (e) => {
